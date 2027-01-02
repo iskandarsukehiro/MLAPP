@@ -101,7 +101,15 @@ def run_predictions(raw_df, meta, binary_booster, type_booster, threshold, is_ma
         else pd.Series(np.arange(len(dedup_raw)), dtype=str)
     )
 
-    df_clean = dedup_raw if is_manual else preprocess_dataframe(dedup_raw, meta=meta)
+    if is_manual:
+        # Work out the flags and cap from the measurements, same as for a batch file
+        df_clean = dedup_raw.copy()
+        df_clean["dark_current_nA"] = df_clean["dark_current_nA"].clip(upper=meta["cap"])
+        df_clean["high_humidity_flag"] = (df_clean["ambient_humidity_pct"] > meta["humidity_90th"]).astype(int)
+        df_clean["high_particle_flag"] = (df_clean["particle_count_per_m3"] > meta["particle_90th"]).astype(int)
+        df_clean = df_clean[meta["selected_features"]]
+    else:
+        df_clean = preprocess_dataframe(dedup_raw, meta=meta)
     X_input = preprocessor.transform(df_clean)
 
     dmat = xgb.DMatrix(X_input)
@@ -131,6 +139,8 @@ preprocessor = meta["preprocessor"]
 default_threshold = float(meta.get("threshold", 0.5))
 label_encoder = meta["label_encoder"]
 num_specs, cat_specs = extract_feature_specs(preprocessor)
+# The two flags are calculated, so the user is not asked to enter them
+manual_num_specs = [x for x in num_specs if x[0] not in ("high_humidity_flag", "high_particle_flag")]
 
 # ---------------- Sidebar ----------------
 with st.sidebar:
@@ -174,10 +184,10 @@ with tab_manual:
                 with cat_cols[i % 3]:
                     user_inputs[col_name] = st.selectbox(col_name, options=options)
 
-        if num_specs:
+        if manual_num_specs:
             st.markdown("**Numeric Measurements**")
             num_cols = st.columns(3)
-            for i, (col_name, default_val) in enumerate(num_specs):
+            for i, (col_name, default_val) in enumerate(manual_num_specs):
                 with num_cols[i % 3]:
                     user_inputs[col_name] = st.number_input(
                         col_name,
@@ -224,11 +234,19 @@ with tab_batch:
             st.dataframe(raw_df.head(10), use_container_width=True)
 
         if st.button("Run Batch Predictions", type="primary", use_container_width=True):
-            with st.spinner("Running defect detection..."):
-                results_df = run_predictions(
-                    raw_df, meta, binary_booster, type_booster, threshold, is_manual=False
-                )
+            try:
+                with st.spinner("Running defect detection..."):
+                    st.session_state["results"] = run_predictions(
+                        raw_df, meta, binary_booster, type_booster, threshold, is_manual=False
+                    )
+                    st.session_state["results_file"] = uploaded_file.file_id
+            except Exception as e:
+                st.session_state.pop("results", None)
+                st.error(f"Could not process this file: {e}")
 
+        # Results stay on screen when the filter or download button is clicked
+        if "results" in st.session_state and st.session_state.get("results_file") == uploaded_file.file_id:
+            results_df = st.session_state["results"]
             total_units = len(results_df)
             defective_count = int(results_df["is_defective"].sum())
             good_count = total_units - defective_count
